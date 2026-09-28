@@ -1,0 +1,549 @@
+veltrix/
+├── src/
+│   ├── cli.ts
+│   ├── config.ts
+│   ├── types.ts
+│   ├── checker.ts
+│   ├── formatter.ts
+│   └── index.ts
+├── tests/
+│   └── checker.test.ts
+├── .gitignore
+├── package.json
+├── tsconfig.json
+├── README.md
+└── veltrix.config.json
+
+
+// ==============================
+// package.json
+// ==============================
+
+{
+  "name": "veltrix",
+  "version": "1.0.0",
+  "description": "A lightweight CLI for monitoring and validating API endpoints.",
+  "type": "module",
+  "bin": {
+    "veltrix": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js",
+    "test": "vitest run",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "chalk": "^5.4.1",
+    "commander": "^13.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}
+
+
+// ==============================
+// tsconfig.json
+// ==============================
+
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "src",
+    "outDir": "dist",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}
+
+
+// ==============================
+// .gitignore
+// ==============================
+
+node_modules/
+dist/
+.env
+.DS_Store
+coverage/
+*.log
+
+
+// ==============================
+// veltrix.config.json
+// ==============================
+
+{
+  "timeout": 5000,
+  "endpoints": [
+    {
+      "name": "GitHub API",
+      "url": "https://api.github.com",
+      "method": "GET",
+      "expectedStatus": 200
+    },
+    {
+      "name": "Example API",
+      "url": "https://jsonplaceholder.typicode.com/posts/1",
+      "method": "GET",
+      "expectedStatus": 200
+    }
+  ]
+}
+
+
+// ==============================
+// src/types.ts
+// ==============================
+
+export type HttpMethod =
+  | "GET"
+  | "POST"
+  | "PUT"
+  | "PATCH"
+  | "DELETE";
+
+export interface EndpointConfig {
+  name: string;
+  url: string;
+  method: HttpMethod;
+  expectedStatus?: number;
+}
+
+export interface VeltrixConfig {
+  timeout: number;
+  endpoints: EndpointConfig[];
+}
+
+export interface CheckResult {
+  name: string;
+  url: string;
+  method: string;
+  status: number | null;
+  expectedStatus: number | null;
+  responseTime: number | null;
+  healthy: boolean;
+  error?: string;
+}
+
+
+// ==============================
+// src/config.ts
+// ==============================
+
+import { readFile } from "node:fs/promises";
+import type { VeltrixConfig } from "./types.js";
+
+export async function loadConfig(
+  path = "veltrix.config.json"
+): Promise<VeltrixConfig> {
+  try {
+    const content = await readFile(path, "utf-8");
+    const config = JSON.parse(content) as VeltrixConfig;
+
+    validateConfig(config);
+
+    return config;
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new Error("Configuration file contains invalid JSON.");
+    }
+
+    throw new Error(
+      `Unable to load configuration: ${
+        error instanceof Error ? error.message : "Unknown error"
+      }`
+    );
+  }
+}
+
+function validateConfig(config: VeltrixConfig): void {
+  if (!config || typeof config !== "object") {
+    throw new Error("Invalid configuration.");
+  }
+
+  if (!Array.isArray(config.endpoints)) {
+    throw new Error("Configuration must contain an endpoints array.");
+  }
+
+  if (
+    typeof config.timeout !== "number" ||
+    config.timeout <= 0
+  ) {
+    throw new Error("Timeout must be a positive number.");
+  }
+
+  for (const endpoint of config.endpoints) {
+    if (!endpoint.name || !endpoint.url || !endpoint.method) {
+      throw new Error(
+        "Each endpoint requires name, url and method."
+      );
+    }
+
+    try {
+      new URL(endpoint.url);
+    } catch {
+      throw new Error(`Invalid URL: ${endpoint.url}`);
+    }
+  }
+}
+
+
+// ==============================
+// src/checker.ts
+// ==============================
+
+import type {
+  CheckResult,
+  EndpointConfig
+} from "./types.js";
+
+export async function checkEndpoint(
+  endpoint: EndpointConfig,
+  timeout: number
+): Promise<CheckResult> {
+  const controller = new AbortController();
+
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, timeout);
+
+  const start = performance.now();
+
+  try {
+    const response = await fetch(endpoint.url, {
+      method: endpoint.method,
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Veltrix/1.0"
+      }
+    });
+
+    const responseTime = Math.round(
+      performance.now() - start
+    );
+
+    const expectedStatus =
+      endpoint.expectedStatus ?? 200;
+
+    return {
+      name: endpoint.name,
+      url: endpoint.url,
+      method: endpoint.method,
+      status: response.status,
+      expectedStatus,
+      responseTime,
+      healthy: response.status === expectedStatus
+    };
+  } catch (error) {
+    const responseTime = Math.round(
+      performance.now() - start
+    );
+
+    return {
+      name: endpoint.name,
+      url: endpoint.url,
+      method: endpoint.method,
+      status: null,
+      expectedStatus: endpoint.expectedStatus ?? 200,
+      responseTime,
+      healthy: false,
+      error:
+        error instanceof Error
+          ? error.name === "AbortError"
+            ? "Request timed out"
+            : error.message
+          : "Unknown error"
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function checkAll(
+  endpoints: EndpointConfig[],
+  timeout: number
+): Promise<CheckResult[]> {
+  return Promise.all(
+    endpoints.map((endpoint) =>
+      checkEndpoint(endpoint, timeout)
+    )
+  );
+}
+
+
+// ==============================
+// src/formatter.ts
+// ==============================
+
+import chalk from "chalk";
+import type { CheckResult } from "./types.js";
+
+export function formatResults(
+  results: CheckResult[]
+): void {
+  console.log("");
+  console.log(chalk.bold("Veltrix API Monitor"));
+  console.log(chalk.gray("────────────────────────────────────"));
+
+  for (const result of results) {
+    const state = result.healthy
+      ? chalk.green("PASS")
+      : chalk.red("FAIL");
+
+    const status =
+      result.status === null
+        ? chalk.gray("N/A")
+        : String(result.status);
+
+    const latency =
+      result.responseTime === null
+        ? "N/A"
+        : `${result.responseTime}ms`;
+
+    console.log(
+      `${state}  ${result.name}`
+    );
+
+    console.log(
+      `      ${result.method} ${result.url}`
+    );
+
+    console.log(
+      `      Status: ${status} | Latency: ${latency}`
+    );
+
+    if (result.error) {
+      console.log(
+        `      Error: ${chalk.red(result.error)}`
+      );
+    }
+
+    console.log("");
+  }
+
+  const passed = results.filter(
+    (result) => result.healthy
+  ).length;
+
+  const failed = results.length - passed;
+
+  console.log(
+    chalk.bold(
+      `Summary: ${passed} passed, ${failed} failed`
+    )
+  );
+
+  console.log("");
+}
+
+
+export function formatJson(
+  results: CheckResult[]
+): string {
+  return JSON.stringify(
+    {
+      timestamp: new Date().toISOString(),
+      total: results.length,
+      passed: results.filter((r) => r.healthy).length,
+      failed: results.filter((r) => !r.healthy).length,
+      results
+    },
+    null,
+    2
+  );
+}
+
+
+// ==============================
+// src/index.ts
+// ==============================
+
+export { loadConfig } from "./config.js";
+export {
+  checkEndpoint,
+  checkAll
+} from "./checker.js";
+
+export {
+  formatResults,
+  formatJson
+} from "./formatter.js";
+
+export type {
+  EndpointConfig,
+  VeltrixConfig,
+  CheckResult,
+  HttpMethod
+} from "./types.js";
+
+
+// ==============================
+// src/cli.ts
+// ==============================
+
+#!/usr/bin/env node
+
+import { Command } from "commander";
+import { loadConfig } from "./config.js";
+import { checkAll } from "./checker.js";
+import {
+  formatResults,
+  formatJson
+} from "./formatter.js";
+
+const program = new Command();
+
+program
+  .name("veltrix")
+  .description(
+    "A lightweight API monitoring and validation CLI."
+  )
+  .version("1.0.0");
+
+program
+  .command("check")
+  .description("Check configured API endpoints")
+  .option(
+    "-c, --config <path>",
+    "Path to configuration file",
+    "veltrix.config.json"
+  )
+  .option(
+    "-t, --timeout <ms>",
+    "Request timeout in milliseconds"
+  )
+  .option(
+    "--json",
+    "Return machine-readable JSON"
+  )
+  .action(async (options) => {
+    try {
+      const config = await loadConfig(
+        options.config
+      );
+
+      const timeout = options.timeout
+        ? Number(options.timeout)
+        : config.timeout;
+
+      if (
+        !Number.isFinite(timeout) ||
+        timeout <= 0
+      ) {
+        throw new Error(
+          "Timeout must be a positive number."
+        );
+      }
+
+      const results = await checkAll(
+        config.endpoints,
+        timeout
+      );
+
+      if (options.json) {
+        console.log(formatJson(results));
+      } else {
+        formatResults(results);
+      }
+
+      const hasFailures = results.some(
+        (result) => !result.healthy
+      );
+
+      process.exitCode = hasFailures ? 1 : 0;
+    } catch (error) {
+      console.error(
+        `Error: ${
+          error instanceof Error
+            ? error.message
+            : "Unknown error"
+        }`
+      );
+
+      process.exitCode = 1;
+    }
+  });
+
+program.parseAsync(process.argv);
+
+
+// ==============================
+// tests/checker.test.ts
+// ==============================
+
+import { describe, expect, it } from "vitest";
+import { checkEndpoint } from "../src/checker.js";
+
+describe("checkEndpoint", () => {
+  it("should return a healthy result for a valid endpoint", async () => {
+    const result = await checkEndpoint(
+      {
+        name: "Example",
+        url: "https://example.com",
+        method: "GET",
+        expectedStatus: 200
+      },
+      5000
+    );
+
+    expect(result.healthy).toBe(true);
+    expect(result.status).toBe(200);
+    expect(result.responseTime).toBeGreaterThanOrEqual(0);
+  });
+
+  it("should handle unreachable endpoints", async () => {
+    const result = await checkEndpoint(
+      {
+        name: "Invalid",
+        url: "http://127.0.0.1:59999",
+        method: "GET",
+        expectedStatus: 200
+      },
+      1000
+    );
+
+    expect(result.healthy).toBe(false);
+    expect(result.status).toBeNull();
+    expect(result.error).toBeDefined();
+  });
+});
+
+
+// ==============================
+// README.md
+// ==============================
+
+# Veltrix
+
+A lightweight and extensible CLI for monitoring and validating API endpoints.
+
+## Features
+
+- HTTP health checks
+- Response-time measurement
+- Expected status validation
+- Configurable request timeout
+- JSON output for automation
+- CI/CD friendly exit codes
+- TypeScript architecture
+- Zero external monitoring service required
+
+## Installation
+
+Clone the repository:
+
+```bash
+git clone https://github.com/YOUR_USERNAME/veltrix.git
+cd veltrix
